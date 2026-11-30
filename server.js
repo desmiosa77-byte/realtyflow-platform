@@ -38,6 +38,10 @@ addColumn('tenants', 'trial_ends_at', 'TEXT');
 addColumn('tenants', 'plan', 'TEXT');
 addColumn('tenants', 'plan_expires_at', 'TEXT');
 addColumn('leads', 'email', 'TEXT');
+addColumn('leads', 'followup_stage', 'INTEGER DEFAULT 0');
+addColumn('leads', 'followup_sent_at', 'TEXT');
+addColumn('leads', 'followup_draft', 'TEXT');
+addColumn('leads', 'followup_draft_stage', 'INTEGER');
 
 // ---------- AUTH HELPERS ----------
 function getSecret() {
@@ -326,7 +330,7 @@ app.post('/api/chat', async (req, res) => {
     }
 
     db.prepare('INSERT INTO messages (lead_id, role, content) VALUES (?, ?, ?)').run(currentLeadId, 'assistant', replyText);
-    db.prepare("UPDATE leads SET last_contacted_at = datetime('now') WHERE id = ?").run(currentLeadId);
+    db.prepare("UPDATE leads SET last_contacted_at = datetime('now'), followup_stage = 0, followup_draft = NULL, followup_draft_stage = NULL WHERE id = ?").run(currentLeadId);
 
     const classification = classifyStatus(message);
     let handoffMessage = null;
@@ -459,6 +463,107 @@ app.patch('/api/me/leads/:id', requireAuth, (req, res) => {
   if (!['New', 'Warm', 'Hot', 'Closed'].includes(status)) return res.status(400).json({ error: 'Invalid status' });
   db.prepare('UPDATE leads SET status = ?, status_reason = ? WHERE id = ? AND tenant_id = ?')
     .run(status, 'Set by agent', req.params.id, req.tenant.id);
+  res.json({ ok: true });
+});
+
+// ---------- FOLLOW-UP QUEUE ----------
+// A buyer is "due" when they went quiet: stage 0 after 1 day, stage 1 after 3 days, stage 2 after 7 days.
+const FOLLOWUP_DAYS = [1, 3, 7];
+function utcMs(s) { return new Date(String(s).replace(' ', 'T') + 'Z').getTime(); }
+
+function dueFollowups(tenantId) {
+  const rows = db.prepare(
+    "SELECT * FROM leads WHERE tenant_id = ? AND status IN ('New','Warm','Hot') AND phone IS NOT NULL AND phone != ''"
+  ).all(tenantId);
+  const now = Date.now();
+  return rows.filter(l => {
+    const stage = l.followup_stage || 0;
+    if (stage >= FOLLOWUP_DAYS.length) return false;
+    const quietDays = (now - utcMs(l.last_contacted_at)) / 86400000;
+    return quietDays >= FOLLOWUP_DAYS[stage];
+  }).sort((a, b) => utcMs(a.last_contacted_at) - utcMs(b.last_contacted_at));
+}
+
+function fallbackDraft(tenant, lead, stage) {
+  const who = lead.name ? `Hi ${lead.name}` : 'Hi';
+  if (stage === 0) return `${who}, it's ${tenant.agent_name} from ${tenant.business_name}. Just checking in on the property you asked about. Would you like more details or a viewing?`;
+  if (stage === 1) return `${who}, ${tenant.agent_name} here from ${tenant.business_name}. The property you asked about is still available. Shall I arrange a time for you to see it?`;
+  return `${who}, ${tenant.agent_name} from ${tenant.business_name}. I don't want you to miss out, so this is my last check-in. Are you still looking?`;
+}
+
+async function generateDraft(tenant, lead, stage) {
+  try {
+    const history = db.prepare('SELECT role, content FROM messages WHERE lead_id = ? ORDER BY id DESC LIMIT 10').all(lead.id).reverse();
+    const props = propertiesAsText(getProperties(tenant.id));
+    const goal = stage === 0 ? 'a friendly first check-in, one day after they went quiet'
+      : stage === 1 ? 'a helpful second message that adds value, such as mentioning a matching listing'
+      : 'a short, polite final message, with no pressure';
+    const system = `You write WhatsApp follow-up messages for a real estate agent.
+Agent: ${tenant.agent_name} from ${tenant.business_name}. Tone: ${tenant.tone_notes || 'friendly and professional'}.
+Buyer name: ${lead.name || 'unknown'}.
+Write ${goal}.
+Rules: plain text only, under 45 words, sounds like a real person, mention what the buyer asked about, ask exactly ONE simple question, no emojis, no hashtags, never invent prices or listings. Only use these listings:
+${props}
+Reply with ONLY the message text.`;
+    const r = await fetch('https://api.groq.com/openai/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${process.env.GROQ_API_KEY}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        model: 'openai/gpt-oss-120b',
+        max_tokens: 300,
+        reasoning_effort: 'low',
+        messages: [
+          { role: 'system', content: system },
+          { role: 'user', content: 'Conversation so far:\n' + history.map(m => `${m.role === 'user' ? 'Buyer' : 'Assistant'}: ${m.content}`).join('\n') }
+        ]
+      })
+    });
+    const data = await r.json();
+    if (!r.ok) throw new Error('groq ' + r.status);
+    const text = String(data.choices[0].message.content || '').trim().replace(/^["']|["']$/g, '');
+    if (!text) throw new Error('empty draft');
+    return text;
+  } catch (err) {
+    console.error('DRAFT ERROR', err.message);
+    return fallbackDraft(tenant, lead, stage);
+  }
+}
+
+app.get('/api/me/followups', requireAuth, async (req, res) => {
+  try {
+    const due = dueFollowups(req.tenant.id);
+    // write missing drafts (max 5 per request so the page stays quick)
+    const needs = due.filter(l => !l.followup_draft || l.followup_draft_stage !== (l.followup_stage || 0)).slice(0, 5);
+    await Promise.all(needs.map(async l => {
+      const stage = l.followup_stage || 0;
+      const draft = await generateDraft(req.tenant, l, stage);
+      db.prepare('UPDATE leads SET followup_draft = ?, followup_draft_stage = ? WHERE id = ?').run(draft, stage, l.id);
+      l.followup_draft = draft; l.followup_draft_stage = stage;
+    }));
+    const items = due.map(l => {
+      const stage = l.followup_stage || 0;
+      const draft = l.followup_draft_stage === stage ? l.followup_draft : null;
+      return {
+        id: l.id, name: l.name, phone: l.phone, email: l.email, status: l.status,
+        day: FOLLOWUP_DAYS[stage], stage,
+        quietDays: Math.floor((Date.now() - utcMs(l.last_contacted_at)) / 86400000),
+        draft,
+        whatsappUrl: draft ? `https://wa.me/${normalizeWhatsapp(l.phone)}?text=${encodeURIComponent(draft)}` : null
+      };
+    });
+    res.json({ count: items.length, items });
+  } catch (err) {
+    console.error(err);
+    res.status(500).json({ error: 'Could not load follow-ups' });
+  }
+});
+
+// Agent tapped Send: move this buyer to the next follow-up stage
+app.post('/api/me/followups/:id/sent', requireAuth, (req, res) => {
+  const lead = db.prepare('SELECT id, followup_stage FROM leads WHERE id = ? AND tenant_id = ?').get(req.params.id, req.tenant.id);
+  if (!lead) return res.status(404).json({ error: 'Lead not found' });
+  db.prepare("UPDATE leads SET followup_stage = ?, followup_sent_at = datetime('now'), followup_draft = NULL, followup_draft_stage = NULL WHERE id = ?")
+    .run((lead.followup_stage || 0) + 1, lead.id);
   res.json({ ok: true });
 });
 
