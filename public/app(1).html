@@ -36,7 +36,7 @@
   label small { font-weight: 400; color: var(--muted); }
   input, select, textarea { width: 100%; padding: 12px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
   textarea { min-height: 84px; resize: vertical; }
-  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 0; border-radius: 8px; padding: 12px 18px; font-weight: 600; background: var(--brand); color: #fff; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; border: 0; border-radius: 8px; padding: 12px 18px; font-weight: 600; background: var(--brand); color: #fff; text-decoration: none; }
   .btn.block { width: 100%; margin-top: 20px; }
   .btn.ghost { background: transparent; color: var(--brand); border: 1px solid var(--line); }
   .btn.small { padding: 8px 12px; font-size: .9rem; }
@@ -58,6 +58,7 @@
   nav.tabs { max-width: 960px; margin: 0 auto; padding: 0 12px; display: flex; gap: 4px; overflow-x: auto; }
   nav.tabs button { background: none; border: 0; padding: 12px; font-weight: 600; color: var(--muted); border-bottom: 3px solid transparent; white-space: nowrap; }
   nav.tabs button[aria-selected="true"] { color: var(--ink); border-color: var(--brand); }
+  .count { display: inline-block; background: var(--hot); color: #fff; border-radius: 999px; padding: 1px 7px; font-size: .78rem; margin-left: 4px; vertical-align: 1px; }
   main { max-width: 960px; margin: 0 auto; padding: 16px; }
   .banner { background: #fff4e5; border: 1px solid #f3d29b; border-radius: var(--radius); padding: 12px 14px; margin-bottom: 14px; }
   .banner.expired { background: #fdeceb; border-color: #f3b8b3; }
@@ -76,6 +77,12 @@
   .status.Hot { color: var(--hot); } .status.Warm { color: var(--warm); } .status.New { color: var(--new); } .status.Closed { color: var(--closed); }
   .empty { text-align: center; color: var(--muted); padding: 36px 12px; }
   .empty strong { display: block; color: var(--ink); font-family: var(--head); font-size: 1.15rem; margin-bottom: 6px; }
+
+  /* Follow-ups */
+  .fu { margin-bottom: 14px; }
+  .fu-msg { margin: 12px 0; max-width: 100%; background: #eef0f3; }
+  .fu-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .fu-stage { font-size: .8rem; font-weight: 600; color: var(--brand); background: var(--brand-soft); padding: 4px 9px; border-radius: 999px; white-space: nowrap; }
 
   /* Conversation sheet */
   .sheet-bg { position: fixed; inset: 0; background: rgba(15,27,45,.45); z-index: 20; display: flex; align-items: flex-end; justify-content: center; }
@@ -145,6 +152,7 @@
     </div>
     <nav class="tabs" role="tablist">
       <button role="tab" data-tab="leads" aria-selected="true">Leads</button>
+      <button role="tab" data-tab="followups" aria-selected="false">Follow-ups <span id="fuBadge" class="count hidden">0</span></button>
       <button role="tab" data-tab="listings" aria-selected="false">Listings</button>
       <button role="tab" data-tab="live" aria-selected="false">Go live</button>
       <button role="tab" data-tab="settings" aria-selected="false">Settings</button>
@@ -153,6 +161,7 @@
   <main>
     <div id="banner"></div>
     <div id="tab-leads"></div>
+    <div id="tab-followups" class="hidden"></div>
     <div id="tab-listings" class="hidden"></div>
     <div id="tab-live" class="hidden"></div>
     <div id="tab-settings" class="hidden"></div>
@@ -166,7 +175,7 @@
 var UPGRADE_URL = 'https://wa.me/'; // TODO: put your number, e.g. https://wa.me/234XXXXXXXXXX
 
 var token = localStorage.getItem('rf_token');
-var me = null, leads = [], filter = 'All', timer = null, mode = 'signup';
+var me = null, leads = [], followups = [], filter = 'All', timer = null, mode = 'signup';
 
 function $(id) { return document.getElementById(id); }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c]; }); }
@@ -234,7 +243,7 @@ function boot(firstTime) {
   return api('GET', '/api/me').then(function (d) {
     me = d;
     $('auth').classList.add('hidden'); $('app').classList.remove('hidden');
-    renderHeader(); renderLive(); renderSettings(); loadListings();
+    renderHeader(); renderLive(); renderSettings(); loadListings(); loadFollowups();
     return loadLeads().then(function () { showTab(firstTime ? 'listings' : 'leads'); });
   });
 }
@@ -251,10 +260,13 @@ function renderHeader() {
   else pill.textContent = 'Active';
 }
 function showTab(name) {
-  ['leads', 'listings', 'live', 'settings'].forEach(function (t) { $('tab-' + t).classList.toggle('hidden', t !== name); });
+  ['leads', 'followups', 'listings', 'live', 'settings'].forEach(function (t) { $('tab-' + t).classList.toggle('hidden', t !== name); });
   document.querySelectorAll('nav.tabs button').forEach(function (b) { b.setAttribute('aria-selected', b.dataset.tab === name ? 'true' : 'false'); });
   clearInterval(timer);
-  if (name === 'leads') timer = setInterval(loadLeads, 30000);
+  if (name === 'leads' || name === 'followups') {
+    if (name === 'followups') loadFollowups();
+    timer = setInterval(function () { loadLeads(); loadFollowups(); }, 30000);
+  }
 }
 document.querySelectorAll('nav.tabs button').forEach(function (b) { b.onclick = function () { showTab(b.dataset.tab); }; });
 
@@ -300,6 +312,61 @@ function openLead(id) {
   }).catch(function (e) { $('msgs').textContent = e.message; });
 }
 function waDigits(p) { var d = String(p).replace(/\D/g, ''); return (d.length === 11 && d[0] === '0') ? '234' + d.slice(1) : d; }
+
+/* ---------- FOLLOW-UPS ---------- */
+var STAGE_LABEL = ['1 day quiet', '3 days quiet', '7 days quiet'];
+function loadFollowups() {
+  return api('GET', '/api/me/followups').then(function (d) {
+    followups = Array.isArray(d) ? d : (d.followups || []);
+    renderFollowups();
+  }).catch(function () {});
+}
+function fallbackDraft(f) {
+  var first = f.name ? String(f.name).split(' ')[0] : 'there';
+  return 'Hi ' + first + ', just checking in. Are you still looking for a property? Happy to help narrow it down. What are you looking for?';
+}
+function renderFollowups() {
+  var n = followups.length, b = $('fuBadge');
+  b.textContent = n; b.classList.toggle('hidden', !n);
+  var html = '<div class="card"><h3>Buyers to follow up</h3><p class="hint">These buyers have gone quiet. Tap <b>Send on WhatsApp</b> to open the message in your own WhatsApp, then send it from there.</p></div>';
+  if (!n) {
+    html += '<div class="empty"><strong>Nobody to follow up right now</strong>Quiet buyers show up here after 1, 3 and 7 days.</div>';
+  } else {
+    html += followups.map(function (f) {
+      var stage = Math.min(Number(f.stage) || 0, 2);
+      var msg = f.draft || f.followup_draft || fallbackDraft(f);
+      return '<div class="card fu" data-id="' + esc(f.id) + '">' +
+        '<div class="lead-top"><span class="lead-name">' + esc(f.name || 'Unnamed visitor') + '</span><span class="fu-stage">' + STAGE_LABEL[stage] + '</span></div>' +
+        '<div class="lead-meta">' + esc(f.phone || 'No number') + ' · last chat ' + ago(f.last_contacted_at) + '</div>' +
+        '<div class="msg assistant fu-msg">' + esc(msg) + '</div>' +
+        '<div class="fu-actions">' +
+          '<button class="btn small" data-act="send">Send on WhatsApp</button>' +
+          '<button class="btn ghost small" data-act="close">Mark Closed</button>' +
+        '</div></div>';
+    }).join('');
+  }
+  $('tab-followups').innerHTML = html;
+  $('tab-followups').querySelectorAll('.fu').forEach(function (card) {
+    var id = card.dataset.id;
+    card.querySelector('[data-act="send"]').onclick = function () { sendFollowup(id); };
+    card.querySelector('[data-act="close"]').onclick = function () { closeFollowup(id); };
+  });
+}
+function sendFollowup(id) {
+  var f = followups.filter(function (x) { return String(x.id) === String(id); })[0]; if (!f) return;
+  var msg = f.draft || f.followup_draft || fallbackDraft(f);
+  var url = f.whatsappUrl || ('https://wa.me/' + waDigits(f.phone) + '?text=' + encodeURIComponent(msg));
+  // Open WhatsApp synchronously so the browser does not block it as a popup
+  window.open(url, '_blank', 'noopener');
+  api('POST', '/api/me/followups/' + encodeURIComponent(id) + '/sent')
+    .then(function () { toast('Moved to next follow-up'); loadFollowups(); })
+    .catch(function (e) { toast(e.message); });
+}
+function closeFollowup(id) {
+  api('PATCH', '/api/me/leads/' + encodeURIComponent(id), { status: 'Closed' })
+    .then(function () { toast('Marked Closed'); loadFollowups(); loadLeads(); })
+    .catch(function (e) { toast(e.message); });
+}
 
 /* ---------- LISTINGS ---------- */
 function loadListings() {
